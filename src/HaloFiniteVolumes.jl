@@ -1,16 +1,18 @@
 """
     HaloFiniteVolumes
 
-Finite volumes on HaloArrays grids for two kinds of systems, written against a small model
+Finite volumes on HaloArrays grids for three kinds of systems, written against a small model
 contract:
 
+- a [`DirectSystem`](@ref), `∂ₜU + ∂ᵢFⁱ(U) + S = 0` with the evolved fields as the state:
+  Rusanov fluxes, nothing to invert and nothing to cache;
 - a [`ConservativeSystem`](@ref), `∂ₜC + ∂ᵢFⁱ + S_C = 0`: Rusanov fluxes;
 - a [`NonConservativeSystem`](@ref), the same conservation laws coupled to non-conservative
   (relaxation) rows `H ∂ₜW + Eₜ ∂ₜq + aⁱ ∂ᵢW + Bⁱ ∂ᵢq + S_W = 0`: Rusanov fluxes for the
   conserved rows, path-conservative fluctuations of the Schur-reduced jump for the others.
 
 A model is a struct that subtypes one of the two and defines the contract's functions for
-itself. The kernel (`allocate`, `rhs!`, `max_dt`, `ssprk2_step!`, `recover_primitives!`) knows
+itself. The kernel (`allocate`, `rhs!`, `max_dt`, `ssprk2_step!`, `ssprk3_step!`, `recover_primitives!`) knows
 no physics and no geometry: densities, fluxes and blocks may depend on position and time
 through the model's `closure`, and a metric factor such as `√-g` is simply part of them. The
 toolkit at the top of the file (`newton_recover`, `schur_reduce`,
@@ -23,7 +25,8 @@ module HaloFiniteVolumes
 using StaticArrays
 using LinearAlgebra
 using HaloArrays
-using HaloArrays: CellGeometry, Dim, map_dims, cell_center, cell_width, cell_volume, face_center, face_area
+using HaloArrays: CellGeometry, Dim, map_dims, cell_center, cell_width, cell_volume, face_center, face_area,
+                  tile_count, tile_parent, tile_foreach
 
 """
     newton_recover(conserved, jacobian, closure, U, q0; admissible, tol, maxit) -> (q, par, r)
@@ -168,9 +171,35 @@ functions below, all pure and returning static arrays. To build on a
 """
 abstract type NonConservativeSystem{NQ,NW,D} end
 
-"Either kind of system: what the shared hooks and the time stepper are defined for."
+"""
+    DirectSystem{N,D}
+
+`N` conservation laws in `D` space dimensions whose evolved fields are the state itself:
+
+    ∂ₜU + ∂ᵢFⁱ(U) + S(U, x, t) = 0.
+
+There are no primitives to recover and no closure to cache, so `allocate` builds only the state
+and its work copies, and `primitive` and `cache` are `nothing` in every call. It is meant for
+linear systems and others with a cheap flux (Maxwell, advection, waves): the right-hand side is
+one loop over the cells that evaluates the flux on both faces of each cell and writes the cell
+once. A model is a subtype with methods
+
+    flux(sys, U, dim)            -> SVector{N}        required
+    source(sys, U, x, t)         -> SVector{N}        default zero
+    max_speed(sys, U, dim)       -> Real              default 1
+    conserved_names(sys)         -> NTuple{N,Symbol}  default (:u1, …)
+
+A system that needs an equation of state or an inversion is a [`ConservativeSystem`](@ref).
+"""
+abstract type DirectSystem{N,D} end
+
+"A system with primitives: what the recovery hooks and the closure are defined for."
 const AnySystem = Union{ConservativeSystem,NonConservativeSystem}
 
+nq(::DirectSystem{N}) where {N} = N
+nw(::DirectSystem) = 0
+ndirections(::DirectSystem{N,D}) where {N,D} = D
+conserved_names(sys::DirectSystem) = ntuple(i -> Symbol(:u, i), nq(sys))
 nq(::ConservativeSystem{NQ}) where {NQ} = NQ
 nq(::NonConservativeSystem{NQ}) where {NQ} = NQ
 nw(::ConservativeSystem) = 0
@@ -258,10 +287,15 @@ function sources end
 
 "`source(sys::ConservativeSystem, q, par) -> SVector{NQ}`: the source `S_C`, on the left. Default zero."
 source(::ConservativeSystem, q, par) = zero(q)
+"`source(sys::DirectSystem, U, x, t) -> SVector{N}`: the source `S`, on the left. Default zero."
+source(::DirectSystem, U, x, t) = zero(U)
+"`flux(sys::DirectSystem, U, dim) -> SVector{N}`: the flux along `dim`."
+flux(::DirectSystem, U, dim) = error("HaloFiniteVolumes: a DirectSystem must define flux(sys, U, dim)")
 
 "`max_speed(sys, q, W, par, dim)`: an upper bound on the signal speed along `dim`. Default 1."
 max_speed(::NonConservativeSystem, q, W, par, dim) = 1.0
 max_speed(::ConservativeSystem, q, par, dim) = 1.0
+max_speed(::DirectSystem, U, dim) = 1.0
 
 "`admissible(sys, q)`: whether a trial state of the primitive recovery is acceptable."
 admissible(::AnySystem, q) = true
@@ -444,6 +478,9 @@ end
 @inline load_parameters(sys, cache, I) = NamedTuple{parameter_names(sys)}(Tuple(sitevector(cache, I)))
 @inline store_parameters!(::Nothing, I, par) = nothing
 @inline store_parameters!(cache, I, par) = (siteview(cache, I) .= SVector(Tuple(par)); nothing)
+# The sweeps look the storage of a tile up once, outside the loop over its cells or faces.
+@inline cache_tile(::Nothing, tile) = nothing
+@inline cache_tile(cache, tile) = tile_parent(cache, tile)
 
 """
     recover(sys, U, W, seed, x, t; tol = 1e-12, maxit = 20) -> (q, par)
@@ -494,18 +531,22 @@ but a uniform state is then not preserved exactly.
 function rhs!(du, u, sys::NonConservativeSystem{NQ,NW,D}, primitive, cache, geo::CellGeometry, t) where {NQ,NW,D}
     synchronize_halo!(u)
 
-    @inbounds for I in interior_cells(CellRanges(u.c))
-        x = cell_center(geo, I)
-        W = sitevector(u.w, I)
-        q, par = recover(sys, sitevector(u.c, I), W, sitevector(primitive, I), x, t)
-        siteview(primitive, I) .= q
-        store_parameters!(cache, I, par)
+    @inbounds for tile in 1:tile_count(u.c)
+        c, w, p, k = tile_parent(u.c, tile), tile_parent(u.w, tile), tile_parent(primitive, tile), cache_tile(cache, tile)
+        dc, dw     = tile_parent(du.c, tile), tile_parent(du.w, tile)
+        for I in interior_cells(CellRanges(u.c, tile))
+            x = cell_center(geo, I, tile)
+            W = sitevector(w, I)
+            q, par = recover(sys, sitevector(c, I), W, sitevector(p, I), x, t)
+            siteview(p, I) .= q
+            store_parameters!(k, I, par)
 
-        src = sources(sys, q, W, par)
-        tb  = time_blocks(sys, q, W, par)
-        G   = schur_complement(sys, tb, q, W, par)
-        siteview(du.c, I) .= .-src.SC
-        siteview(du.w, I) .= .-schur_reduce(tb.Hm1, tb.E, tb.K, G, src.Sq, src.SW)
+            src = sources(sys, q, W, par)
+            tb  = time_blocks(sys, q, W, par)
+            G   = schur_complement(sys, tb, q, W, par)
+            siteview(dc, I) .= .-src.SC
+            siteview(dw, I) .= .-schur_reduce(tb.Hm1, tb.E, tb.K, G, src.Sq, src.SW)
+        end
     end
     synchronize_halo!(primitive)
     cache === nothing || synchronize_halo!(cache)
@@ -519,34 +560,38 @@ end
 # resolve at compile time; the model sees it as an integer.
 function face_sweep!(du, u, sys::NonConservativeSystem, primitive, cache, geo::CellGeometry, t, fr, d::Dim{dim}) where {dim}
     e = unit_vector(fr, dim)
-    @inbounds for IL in interior_faces(fr, dim)
-        IR = IL + e
-        CL = sitevector(u.c, IL); CR = sitevector(u.c, IR)
-        WL = sitevector(u.w, IL); WR = sitevector(u.w, IR)
-        qL = sitevector(primitive, IL); qR = sitevector(primitive, IR)
-        parL = load_parameters(sys, cache, IL); parR = load_parameters(sys, cache, IR)
+    @inbounds for tile in 1:tile_count(u.c)
+        c, w, p, k = tile_parent(u.c, tile), tile_parent(u.w, tile), tile_parent(primitive, tile), cache_tile(cache, tile)
+        dc, dw     = tile_parent(du.c, tile), tile_parent(du.w, tile)
+        for IL in interior_faces(fr, dim)
+            IR = IL + e
+            CL = sitevector(c, IL); CR = sitevector(c, IR)
+            WL = sitevector(w, IL); WR = sitevector(w, IR)
+            qL = sitevector(p, IL); qR = sitevector(p, IR)
+            parL = load_parameters(sys, k, IL); parR = load_parameters(sys, k, IR)
 
-        α  = max(max_speed(sys, qL, WL, parL, dim), max_speed(sys, qR, WR, parR, dim))
-        FL = flux(sys, qL, WL, parL, dim)
-        FR = flux(sys, qR, WR, parR, dim)
-        F  = rusanov_flux(FL, FR, CL, CR, α)
-        A  = face_area(geo, d, IL)
-        siteview(du.c, IL) .-= (A / cell_volume(geo, IL)) .* F
-        siteview(du.c, IR) .+= (A / cell_volume(geo, IR)) .* F
+            α  = max(max_speed(sys, qL, WL, parL, dim), max_speed(sys, qR, WR, parR, dim))
+            FL = flux(sys, qL, WL, parL, dim)
+            FR = flux(sys, qR, WR, parR, dim)
+            F  = rusanov_flux(FL, FR, CL, CR, α)
+            A  = face_area(geo, d, IL, tile)
+            siteview(dc, IL) .-= (A / cell_volume(geo, IL, tile)) .* F
+            siteview(dc, IR) .+= (A / cell_volume(geo, IR, tile)) .* F
 
-        # Non-conservative rows: blocks at the midpoint of the straight path.
-        x   = face_center(geo, d, IL)
-        qs  = 0.5 * (qL + qR)
-        Ws  = 0.5 * (WL + WR)
-        par = closure(sys, qs, x, t)
-        tb  = time_blocks(sys, qs, Ws, par)
-        sr  = space_rows(sys, qs, Ws, par, dim)
-        G   = schur_complement(sys, tb, qs, Ws, par)
-        ΔW  = WR - WL
-        N   = schur_reduce(tb.Hm1, tb.E, tb.K, G, FR - FL, sr.B * (qR - qL) + sr.a * ΔW)
-        Dm, Dp = fluctuations(N, α, ΔW)
-        siteview(du.w, IL) .-= inv(cell_width(geo, IL)[dim]) .* Dm
-        siteview(du.w, IR) .-= inv(cell_width(geo, IR)[dim]) .* Dp
+            # Non-conservative rows: blocks at the midpoint of the straight path.
+            x   = face_center(geo, d, IL, tile)
+            qs  = 0.5 * (qL + qR)
+            Ws  = 0.5 * (WL + WR)
+            par = closure(sys, qs, x, t)
+            tb  = time_blocks(sys, qs, Ws, par)
+            sr  = space_rows(sys, qs, Ws, par, dim)
+            G   = schur_complement(sys, tb, qs, Ws, par)
+            ΔW  = WR - WL
+            N   = schur_reduce(tb.Hm1, tb.E, tb.K, G, FR - FL, sr.B * (qR - qL) + sr.a * ΔW)
+            Dm, Dp = fluctuations(N, α, ΔW)
+            siteview(dw, IL) .-= inv(cell_width(geo, IL, tile)[dim]) .* Dm
+            siteview(dw, IR) .-= inv(cell_width(geo, IR, tile)[dim]) .* Dp
+        end
     end
     return nothing
 end
@@ -558,10 +603,12 @@ Recover the primitives of `u` into `primitive`, outside a right-hand side: after
 `primitive` holds those of the last stage, not of the new state.
 """
 function recover_primitives!(primitive, u, sys::NonConservativeSystem, geo::CellGeometry, t)
-    @inbounds for I in interior_cells(CellRanges(u.c))
-        x = cell_center(geo, I)
-        q, _ = recover(sys, sitevector(u.c, I), sitevector(u.w, I), sitevector(primitive, I), x, t)
-        siteview(primitive, I) .= q
+    @inbounds for tile in 1:tile_count(u.c)
+        c, w, p = tile_parent(u.c, tile), tile_parent(u.w, tile), tile_parent(primitive, tile)
+        for I in interior_cells(CellRanges(u.c, tile))
+            q, _ = recover(sys, sitevector(c, I), sitevector(w, I), sitevector(p, I), cell_center(geo, I, tile), t)
+            siteview(p, I) .= q
+        end
     end
     synchronize_halo!(primitive)
     return primitive
@@ -575,14 +622,17 @@ Time step `cfl / max_cells Σ_dim max_speed/h`. Reads the primitives and paramet
 """
 function max_dt(u, sys::NonConservativeSystem{NQ,NW,D}, primitive, cache, geo::CellGeometry, cfl) where {NQ,NW,D}
     amax = 0.0
-    @inbounds for I in interior_cells(CellRanges(primitive))
-        q, W, par = sitevector(primitive, I), sitevector(u.w, I), load_parameters(sys, cache, I)
-        h = cell_width(geo, I)
-        a = 0.0
-        for dim in 1:D
-            a += max_speed(sys, q, W, par, dim) / h[dim]
+    @inbounds for tile in 1:tile_count(primitive)
+        w, p, k = tile_parent(u.w, tile), tile_parent(primitive, tile), cache_tile(cache, tile)
+        for I in interior_cells(CellRanges(primitive, tile))
+            q, W, par = sitevector(p, I), sitevector(w, I), load_parameters(sys, k, I)
+            h = cell_width(geo, I, tile)
+            a = 0.0
+            for dim in 1:D
+                a += max_speed(sys, q, W, par, dim) / h[dim]
+            end
+            amax = max(amax, a)
         end
-        amax = max(amax, a)
     end
     return cfl / max(amax, 1.0e-14)
 end
@@ -593,12 +643,31 @@ end
 One strong-stability-preserving two-stage step from `t`: stage 1 at `t`, stage 2 at `t + dt`.
 The step comes from the first stage's speeds. Returns the `dt` taken.
 """
-function ssprk2_step!(u, u1, du, sys::AnySystem, primitive, cache, geo::CellGeometry, t, cfl; dt_max = Inf)
+function ssprk2_step!(u, u1, du, sys, primitive, cache, geo::CellGeometry, t, cfl; dt_max = Inf)
     rhs!(du, u, sys, primitive, cache, geo, t)
     dt = min(max_dt(u, sys, primitive, cache, geo, cfl), dt_max)
     @. u1 = u + dt * du
     rhs!(du, u1, sys, primitive, cache, geo, t + dt)
     @. u = 0.5 * u + 0.5 * (u1 + dt * du)
+    return dt
+end
+
+"""
+    ssprk3_step!(u, u1, du, sys, primitive, cache, geo, t, cfl; dt_max = Inf) -> dt
+
+One strong-stability-preserving three-stage, third-order step (Shu and Osher) from `t`, with
+the same arguments and work arrays as [`ssprk2_step!`](@ref): stages at `t`, `t + dt` and
+`t + dt/2`. The step comes from the first stage's speeds; the scheme has the same stability
+limit as the two-stage one, so the same `cfl` applies.
+"""
+function ssprk3_step!(u, u1, du, sys, primitive, cache, geo::CellGeometry, t, cfl; dt_max = Inf)
+    rhs!(du, u, sys, primitive, cache, geo, t)
+    dt = min(max_dt(u, sys, primitive, cache, geo, cfl), dt_max)
+    @. u1 = u + dt * du
+    rhs!(du, u1, sys, primitive, cache, geo, t + dt)
+    @. u1 = 0.75 * u + 0.25 * (u1 + dt * du)
+    rhs!(du, u1, sys, primitive, cache, geo, t + 0.5 * dt)
+    @. u = (1 / 3) * u + (2 / 3) * (u1 + dt * du)
     return dt
 end
 
@@ -647,12 +716,14 @@ sweep recovers the primitives and caches the closure's parameters; the face swee
 """
 function rhs!(du, u, sys::ConservativeSystem{NQ,D}, primitive, cache, geo::CellGeometry, t) where {NQ,D}
     synchronize_halo!(u)
-    @inbounds for I in interior_cells(CellRanges(u))
-        x = cell_center(geo, I)
-        q, par = recover(sys, sitevector(u, I), sitevector(primitive, I), x, t)
-        siteview(primitive, I) .= q
-        store_parameters!(cache, I, par)
-        siteview(du, I) .= .-source(sys, q, par)
+    @inbounds for tile in 1:tile_count(u)
+        c, p, k, dc = tile_parent(u, tile), tile_parent(primitive, tile), cache_tile(cache, tile), tile_parent(du, tile)
+        for I in interior_cells(CellRanges(u, tile))
+            q, par = recover(sys, sitevector(c, I), sitevector(p, I), cell_center(geo, I, tile), t)
+            siteview(p, I) .= q
+            store_parameters!(k, I, par)
+            siteview(dc, I) .= .-source(sys, q, par)
+        end
     end
     synchronize_halo!(primitive)
     cache === nothing || synchronize_halo!(cache)
@@ -664,25 +735,30 @@ end
 
 function face_sweep!(du, u, sys::ConservativeSystem, primitive, cache, geo::CellGeometry, fr, d::Dim{dim}) where {dim}
     e = unit_vector(fr, dim)
-    @inbounds for IL in interior_faces(fr, dim)
-        IR = IL + e
-        qL = sitevector(primitive, IL); qR = sitevector(primitive, IR)
-        parL = load_parameters(sys, cache, IL); parR = load_parameters(sys, cache, IR)
-        α = max(max_speed(sys, qL, parL, dim), max_speed(sys, qR, parR, dim))
-        F = rusanov_flux(flux(sys, qL, parL, dim), flux(sys, qR, parR, dim),
-                         sitevector(u, IL), sitevector(u, IR), α)
-        A = face_area(geo, d, IL)
-        siteview(du, IL) .-= (A / cell_volume(geo, IL)) .* F
-        siteview(du, IR) .+= (A / cell_volume(geo, IR)) .* F
+    @inbounds for tile in 1:tile_count(u)
+        c, p, k, dc = tile_parent(u, tile), tile_parent(primitive, tile), cache_tile(cache, tile), tile_parent(du, tile)
+        for IL in interior_faces(fr, dim)
+            IR = IL + e
+            qL = sitevector(p, IL); qR = sitevector(p, IR)
+            parL = load_parameters(sys, k, IL); parR = load_parameters(sys, k, IR)
+            α = max(max_speed(sys, qL, parL, dim), max_speed(sys, qR, parR, dim))
+            F = rusanov_flux(flux(sys, qL, parL, dim), flux(sys, qR, parR, dim),
+                             sitevector(c, IL), sitevector(c, IR), α)
+            A = face_area(geo, d, IL, tile)
+            siteview(dc, IL) .-= (A / cell_volume(geo, IL, tile)) .* F
+            siteview(dc, IR) .+= (A / cell_volume(geo, IR, tile)) .* F
+        end
     end
     return nothing
 end
 
 function recover_primitives!(primitive, u, sys::ConservativeSystem, geo::CellGeometry, t)
-    @inbounds for I in interior_cells(CellRanges(u))
-        x = cell_center(geo, I)
-        q, _ = recover(sys, sitevector(u, I), sitevector(primitive, I), x, t)
-        siteview(primitive, I) .= q
+    @inbounds for tile in 1:tile_count(u)
+        c, p = tile_parent(u, tile), tile_parent(primitive, tile)
+        for I in interior_cells(CellRanges(u, tile))
+            q, _ = recover(sys, sitevector(c, I), sitevector(p, I), cell_center(geo, I, tile), t)
+            siteview(p, I) .= q
+        end
     end
     synchronize_halo!(primitive)
     return primitive
@@ -690,14 +766,83 @@ end
 
 function max_dt(u, sys::ConservativeSystem{NQ,D}, primitive, cache, geo::CellGeometry, cfl) where {NQ,D}
     amax = 0.0
-    @inbounds for I in interior_cells(CellRanges(primitive))
-        q, par = sitevector(primitive, I), load_parameters(sys, cache, I)
-        h = cell_width(geo, I)
-        a = 0.0
-        for dim in 1:D
-            a += max_speed(sys, q, par, dim) / h[dim]
+    @inbounds for tile in 1:tile_count(primitive)
+        p, k = tile_parent(primitive, tile), cache_tile(cache, tile)
+        for I in interior_cells(CellRanges(primitive, tile))
+            q, par = sitevector(p, I), load_parameters(sys, k, I)
+            h = cell_width(geo, I, tile)
+            a = 0.0
+            for dim in 1:D
+                a += max_speed(sys, q, par, dim) / h[dim]
+            end
+            amax = max(amax, a)
         end
-        amax = max(amax, a)
+    end
+    return cfl / max(amax, 1.0e-14)
+end
+
+# ════════════════════════════════════════════════════════════════════════════
+# The kernel: a `DirectSystem` on HaloArrays grids
+# ════════════════════════════════════════════════════════════════════════════
+
+"""
+    allocate(sys::DirectSystem, n; halo = 1, boundary_condition = :repeating)
+        -> (; u, u1, du, primitive = nothing, cache = nothing)
+
+Grids for a direct system: the state `u` and two work copies. `primitive` and `cache` are
+`nothing`, there to be passed on to `rhs!`, `max_dt` and the time steppers, which take the same
+arguments for every kind of system. Build the geometry on `u`: `cell_geometry(grids.u, axes)`.
+"""
+function allocate(sys::DirectSystem{N,D}, n::NTuple{D,Integer}; halo::Integer = 1, boundary_condition = :repeating) where {N,D}
+    u = MultiHaloArray(LocalHaloArray, Float64, n, halo; fields = conserved_names(sys), boundary_condition)
+    return (; u, u1 = similar(u), du = similar(u), primitive = nothing, cache = nothing)
+end
+
+"""
+    rhs!(du, u, sys::DirectSystem, nothing, nothing, geo, t)
+
+Right-hand side `dU/dt = −Σ_faces ± A F̂ / Vol − S` with Rusanov fluxes `F̂`, in one loop over
+the cells: each cell evaluates the flux on its own faces and is written once. Every face is
+therefore computed twice, which for a cheap flux costs less than writing it into both
+neighbours, and no cell is written from another one.
+"""
+function rhs!(du, u, sys::DirectSystem{N,D}, ::Nothing, ::Nothing, geo::CellGeometry, t) where {N,D}
+    synchronize_halo!(u)
+    tile_foreach(u) do tile
+        s, d = tile_parent(u, tile), tile_parent(du, tile)
+        @inbounds for I in interior_cells(CellRanges(u, tile))
+            U = sitevector(s, I)
+            V = cell_volume(geo, I, tile)
+            div = sum(map_dims(Val(D)) do dd
+                dim = direction(dd)
+                e   = unit_vector(Val(D), dim)
+                UL  = sitevector(s, I - e); UR = sitevector(s, I + e)
+                a   = max_speed(sys, U, dim)
+                FU  = flux(sys, U, dim)
+                Fm  = rusanov_flux(flux(sys, UL, dim), FU, UL, U, max(max_speed(sys, UL, dim), a))
+                Fp  = rusanov_flux(FU, flux(sys, UR, dim), U, UR, max(a, max_speed(sys, UR, dim)))
+                (face_area(geo, dd, I, tile) / V) * Fp - (face_area(geo, dd, I - e, tile) / V) * Fm
+            end)
+            siteview(d, I) .= .-div .- source(sys, U, cell_center(geo, I, tile), t)
+        end
+    end
+    return du
+end
+@inline direction(::Dim{dim}) where {dim} = dim
+
+function max_dt(u, sys::DirectSystem{N,D}, ::Nothing, ::Nothing, geo::CellGeometry, cfl) where {N,D}
+    amax = 0.0
+    @inbounds for tile in 1:tile_count(u)
+        s = tile_parent(u, tile)
+        for I in interior_cells(CellRanges(u, tile))
+            U = sitevector(s, I)
+            h = cell_width(geo, I, tile)
+            a = 0.0
+            for dim in 1:D
+                a += max_speed(sys, U, dim) / h[dim]
+            end
+            amax = max(amax, a)
+        end
     end
     return cfl / max(amax, 1.0e-14)
 end

@@ -438,6 +438,45 @@ run uniform in $\eta$ against the 2+1 run, equal to rounding), Milne against Min
 the weights, conservation on periodic boxes, and a fluid at rest in Minkowski space seen from
 Milne coordinates ($u^{\hat\eta}=-\sinh\eta$), which must stay as it is.
 
+## 4g. A third kind of system, tile storage, a third-order stepper (2026-12-11)
+
+**`DirectSystem{N,D}`**, for `∂ₜU + ∂ᵢFⁱ(U) + S(U, x, t) = 0` when the evolved fields are the
+state itself (Maxwell, advection, waves). The model defines
+
+    flux(sys, U, dim)            required
+    source(sys, U, x, t)         default zero
+    max_speed(sys, U, dim)       default 1
+    conserved_names(sys)         default (:u1, …)
+
+`allocate` returns `(; u, u1, du, primitive = nothing, cache = nothing)`, and `rhs!`, `max_dt` and
+the steppers take the same arguments as for the other two kinds, so a driver does not change.
+The right-hand side is one loop over the cells: each cell computes the Rusanov flux on its own
+faces and is written once. Every face is computed twice; for a cheap flux that costs less than
+writing each face into both neighbours, and since no cell is written from another the loop runs
+through `tile_foreach`. This is the opposite choice from the two systems with primitives, where
+a face costs a closure and (for the non-conservative rows) a Schur solve: there each face is
+computed once and scattered. Measured on Maxwell with eleven fields (one core, ns per cell):
+49 in 2-D and 155 in 3-D as a `DirectSystem`, against 330 and 397 as a `ConservativeSystem`
+whose primitives are the densities. For DNMR the face sweep is 2/3 to 3/4 of the right-hand
+side (about 720 ns per cell in 2+1, 1850 in 3+1), so computing faces twice would lose there.
+
+**Tile storage.** Every sweep now takes the storage of a tile once, outside its loop
+(`tile_parent(u, tile)`, ranges from `CellRanges(u, tile)`, geometry with the tile argument).
+On HaloArrays 0.17.1 this makes the hydro right-hand sides 7 to 17% faster; on the code of
+0.17.2, where site access on a collection is already static, it is about 3% slower than before.
+The scatter sweeps loop over the tiles serially. Only `LocalHaloArray` grids (one tile) are
+built by `allocate` and tested.
+
+**`ssprk3_step!`**, the three-stage third-order scheme of Shu and Osher, with the arguments and
+work arrays of `ssprk2_step!` (stages at `t`, `t + dt`, `t + dt/2`; same stability limit). The
+space discretisation is first order, so on a hydro run it changes the stability margin and the
+cost (three right-hand sides instead of two), not the order of the result.
+
+Tests: `test/test_direct_maxwell.jl` — Maxwell as a `DirectSystem` against the same equations as
+a `ConservativeSystem`, equal right-hand sides to rounding in one, two and three dimensions with
+and without external charges; a plane wave (first order in space, damping as predicted); the
+order in time of the two steppers on a system without fluxes (2.0 and 3.1).
+
 ## 5. Mapping from the current generated file
 
 | `matrici_shur_general.jl` | Contract |

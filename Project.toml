@@ -1,6 +1,6 @@
 name = "HaloFiniteVolumes"
 uuid = "2824439b-dd73-4395-91e9-b895093d46fc"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Eduardo Grossi"]
 
 [deps]
