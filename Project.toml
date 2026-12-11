@@ -1,0 +1,21 @@
+name = "HaloFiniteVolumes"
+uuid = "2824439b-dd73-4395-91e9-b895093d46fc"
+version = "0.1.0"
+authors = ["Eduardo Grossi"]
+
+[deps]
+HaloArrays = "817e997d-d664-46c1-9042-93a8067e2dd6"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+
+[compat]
+HaloArrays = "0.16, 0.17"
+StaticArrays = "1"
+julia = "1.10"
+
+[extras]
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test", "Random"]
