@@ -415,16 +415,14 @@ The modules are independent; each includes its generated file privately. In the 
 geometry is one association (connection, $\sqrt{-g}$, scale factors of the evolved
 directions), `withGeometry` builds the system and `code` writes the file.
 
-**Open: the shear equations are not symmetric around the flow.** A one-dimensional pulse along
-$z$ in `DNMRCartesian3D` differs from the same pulse along $x$ by a few $10^{-4}$ (relative),
-and the difference does not decrease with the cell size; along $y$ it agrees to rounding. In
-the run along $x$, $\pi^{zz}$ obtained from the constraints is not $\pi^{yy}$. So the five
-evolved shear rows are not equivalent to the row that is eliminated. The likely cause is the
-vorticity term of the shear equation, which uses the unprojected antisymmetric gradient of
-$u$ (and has no $\tau_\pi$): for a flow along $x$ it adds $-2\,\omega_{x0}\,\pi^{0x}$ to
-the $xx$ row and nothing to the $yy$ row. Not verified by removing the term. It affects the
-2+1 Milne model in the same way (there $\pi^{\eta\eta}$ is the eliminated component).
-`test/test_dnmr_3d.jl` has it as a broken test.
+**Closed on 2026-12-17: the shear equations were not symmetric around the flow.** A
+one-dimensional pulse along $z$ in `DNMRCartesian3D` differed from the same pulse along $x$ by a
+few $10^{-4}$ (relative) without decreasing with the cell size. The cause was the vorticity term
+of the shear equation, which used the unprojected antisymmetric gradient of $u$ (and had no
+$\tau_\pi$), so the equation was not orthogonal to $u^\mu$. The GrossiSolver notebooks now have
+$\tau_\pi(\Delta\Delta\,u\cdot\nabla\pi + \tfrac43\theta\pi) + 2\eta\sigma + \pi = 0$, the equation of the
+exact Gubser solution, with no vorticity term; the difference is now $5.3$, $3.2$,
+$1.7\times10^{-4}$ for 32, 64, 128 cells and `test/test_dnmr_3d.jl` tests that it decreases.
 
 Tests. The older `src/matrici_shur_general.jl` is used only by `test/legacy/milne_sweeps.jl`,
 the reference: `test/test_dnmr_model.jl` compares every block of the new file with the old one
